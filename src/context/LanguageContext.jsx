@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 
 const LanguageContext = createContext();
 
@@ -139,31 +139,102 @@ export function LanguageProvider({ children }) {
     return current;
   };
 
-  // Text-To-Speech audio player helper
-  const speakText = (text, customLang = null) => {
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const currentUtteranceRef = useRef(null);
+  const [availableVoices, setAvailableVoices] = useState([]);
+
+  useEffect(() => {
+    if ('speechSynthesis' in window) {
+      const loadVoices = () => {
+        const v = window.speechSynthesis.getVoices();
+        if (v && v.length > 0) {
+          setAvailableVoices(v);
+        }
+      };
+      loadVoices();
+      window.speechSynthesis.onvoiceschanged = loadVoices;
+    }
+  }, []);
+
+  // Enhanced Text-To-Speech audio player helper with full callback support
+  const speakText = (text, options = {}) => {
     if (!('speechSynthesis' in window)) {
-      alert(lang === 'hi' ? 'आपके ब्राउज़र में बोलकर सुनाने की सुविधा उपलब्ध नहीं है।' : 'Speech synthesis not supported in this browser.');
+      console.warn('Speech synthesis not supported in this browser.');
       return;
     }
-    window.speechSynthesis.cancel(); // Stop any previous speech
-    const utterance = new SpeechSynthesisUtterance(text);
-    const targetLang = customLang || (lang === 'hi' ? 'hi-IN' : 'en-IN');
+
+    // Stop any ongoing speech first
+    stopSpeaking();
+
+    if (!text || !text.trim()) return;
+
+    // Clean markdown/asterisks from text so TTS reads naturally
+    const spokenText = text.replace(/[*#_`]/g, '').trim();
+
+    // Support both speakText(text, 'hi-IN') and speakText(text, { lang: 'hi-IN', onStart, onEnd, onError })
+    let targetLang = lang === 'hi' ? 'hi-IN' : 'en-IN';
+    let onStartCallback = null;
+    let onEndCallback = null;
+    let onErrorCallback = null;
+
+    if (typeof options === 'string') {
+      targetLang = options;
+    } else if (typeof options === 'object' && options !== null) {
+      if (options.lang) targetLang = options.lang;
+      if (options.onStart) onStartCallback = options.onStart;
+      if (options.onEnd) onEndCallback = options.onEnd;
+      if (options.onError) onErrorCallback = options.onError;
+    }
+
+    const utterance = new SpeechSynthesisUtterance(spokenText);
+    currentUtteranceRef.current = utterance;
     utterance.lang = targetLang;
     utterance.rate = 0.95; // Slightly slower for elderly comprehension
-    
-    // Attempt to pick a natural voice if available
-    const voices = window.speechSynthesis.getVoices();
-    const matchingVoice = voices.find(v => v.lang.startsWith(targetLang.split('-')[0]));
-    if (matchingVoice) {
-      utterance.voice = matchingVoice;
+    utterance.pitch = 1.0;
+
+    // Voice selection: prioritize matching language tag
+    const voices = availableVoices.length > 0 ? availableVoices : window.speechSynthesis.getVoices();
+    const langPrefix = targetLang.split('-')[0].toLowerCase();
+
+    // Prefer exact tag, then prefix match, fallback to first available
+    const voice = voices.find(v => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
+                  voices.find(v => v.lang.toLowerCase().startsWith(langPrefix)) ||
+                  voices.find(v => v.default) ||
+                  null;
+
+    if (voice) {
+      utterance.voice = voice;
     }
-    
+
+    utterance.onstart = () => {
+      setIsSpeaking(true);
+      if (onStartCallback) onStartCallback();
+    };
+
+    utterance.onend = () => {
+      setIsSpeaking(false);
+      currentUtteranceRef.current = null;
+      if (onEndCallback) onEndCallback();
+    };
+
+    utterance.onerror = (e) => {
+      setIsSpeaking(false);
+      currentUtteranceRef.current = null;
+      // 'canceled' or 'interrupted' is expected when user stops
+      if (e.error !== 'canceled' && e.error !== 'interrupted') {
+        console.warn('SpeechSynthesis error:', e.error);
+        if (onErrorCallback) onErrorCallback(e);
+      }
+    };
+
     window.speechSynthesis.speak(utterance);
   };
 
   const stopSpeaking = () => {
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
+      currentUtteranceRef.current = null;
+      setIsSpeaking(false);
     }
   };
 
@@ -176,7 +247,8 @@ export function LanguageProvider({ children }) {
       changeFontSize,
       t,
       speakText,
-      stopSpeaking
+      stopSpeaking,
+      isSpeaking
     }}>
       {children}
     </LanguageContext.Provider>
