@@ -51,11 +51,13 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(distPath, 'index.html'));
 });
 
-// Start Server on 127.0.0.1 (safely avoiding macOS AirPlay 0.0.0.0 conflicts)
+// Determine Host: '0.0.0.0' for Cloud Deployment (Render/Railway/Docker), '127.0.0.1' for local dev
+const HOST = process.env.HOST || (process.env.PORT ? '0.0.0.0' : '127.0.0.1');
+
 function startServer(port) {
-  const server = app.listen(port, '127.0.0.1', () => {
-    console.log(`🚀 Sarkar Saathi AI Server running at http://localhost:${port}/`);
-    console.log(`🌐 API Endpoint: http://localhost:${port}/api/schemes`);
+  const server = app.listen(port, HOST, () => {
+    console.log(`🚀 Sarkar Saathi AI Server running on http://${HOST}:${port}/`);
+    console.log(`🌐 API Endpoint: http://${HOST}:${port}/api/schemes`);
   });
 
   server.on('error', (err) => {
@@ -68,4 +70,8 @@ function startServer(port) {
   });
 }
 
-startServer(DEFAULT_PORT);
+if (!process.env.VERCEL) {
+  startServer(DEFAULT_PORT);
+}
+
+export default app;

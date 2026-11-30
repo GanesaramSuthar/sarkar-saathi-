@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: sarkar-saathi-ai
+    runtime: node
+    plan: free
+    region: oregon
+    buildCommand: npm install && npm run build
+    startCommand: node server/server.js
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: VOICE_PROVIDER
+        value: wispr
+      - key: WISPR_API_URL
+        value: https://platform-api.wisprflow.ai/api/v1/dash/api
+      - key: WISPR_API_KEY
+        sync: false
