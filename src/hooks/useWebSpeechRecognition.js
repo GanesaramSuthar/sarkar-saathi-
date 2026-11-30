@@ -1,17 +1,18 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 
 /**
- * Custom Hook for Browser-Native Web Speech API (SpeechRecognition / webkitSpeechRecognition)
+ * Robust, production-grade hook for Browser-Native Web Speech API
+ * (SpeechRecognition / webkitSpeechRecognition)
  *
- * Zero external API keys, 100% browser-native speech-to-text.
- * Supports:
- * - hi-IN (Hindi & Hinglish)
- * - en-IN (Indian English)
- * - Live interim results & final transcription
- * - Clean hardware stream cleanup and error handling
+ * Fixes:
+ * 1. Removed competing getUserMedia audio stream that causes "audio-capture" errors.
+ * 2. Deduplication guarantee: calculates finalized and interim text deterministically.
+ * 3. Handles long sentences, natural pauses, and continuous recognition without dropouts.
+ * 4. Automatic cleanup of recognition instances on unmount.
+ * 5. Supports 'hi-IN' (Hindi/Hinglish) and 'en-IN' (Indian English).
  */
 export function useWebSpeechRecognition({
-  language = 'hi', // 'hi' | 'en' | 'hinglish'
+  language = 'hi',
   continuous = false,
   onInterim,
   onFinal,
@@ -26,51 +27,53 @@ export function useWebSpeechRecognition({
   const [error, setError] = useState(null);
 
   const recognitionRef = useRef(null);
-  const isManuallyStoppedRef = useRef(false);
-  const activeMediaStreamRef = useRef(null);
+  const isExplicitlyStoppedRef = useRef(false);
+  const restartTimeoutRef = useRef(null);
+  const accumulatedFinalRef = useRef('');
 
-  // Check browser support on mount
+  // Check Web Speech API availability
   useEffect(() => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     setIsSupported(Boolean(SpeechRecognition));
   }, []);
 
-  // Map app language code to BCP-47 tag
-  const getBcp47Lang = useCallback((lang) => {
-    if (lang === 'hi' || lang === 'hinglish') return 'hi-IN';
-    if (lang === 'en') return 'en-IN';
+  const getBcp47Lang = useCallback((langCode) => {
+    if (langCode === 'hi' || langCode === 'hinglish') return 'hi-IN';
+    if (langCode === 'en') return 'en-IN';
     return 'hi-IN';
   }, []);
 
-  const cleanupMicrophoneStream = useCallback(() => {
-    if (activeMediaStreamRef.current) {
-      activeMediaStreamRef.current.getTracks().forEach((track) => track.stop());
-      activeMediaStreamRef.current = null;
-    }
-  }, []);
-
   const stopListening = useCallback(() => {
-    isManuallyStoppedRef.current = true;
+    isExplicitlyStoppedRef.current = true;
+    if (restartTimeoutRef.current) {
+      clearTimeout(restartTimeoutRef.current);
+      restartTimeoutRef.current = null;
+    }
     if (recognitionRef.current) {
       try {
         recognitionRef.current.stop();
       } catch (_) {}
     }
-    cleanupMicrophoneStream();
     setIsListening(false);
-  }, [cleanupMicrophoneStream]);
+    setInterimText('');
+  }, []);
 
   const abortListening = useCallback(() => {
-    isManuallyStoppedRef.current = true;
+    isExplicitlyStoppedRef.current = true;
+    if (restartTimeoutRef.current) {
+      clearTimeout(restartTimeoutRef.current);
+      restartTimeoutRef.current = null;
+    }
     if (recognitionRef.current) {
       try {
         recognitionRef.current.abort();
       } catch (_) {}
     }
-    cleanupMicrophoneStream();
     setIsListening(false);
     setInterimText('');
-  }, [cleanupMicrophoneStream]);
+    accumulatedFinalRef.current = '';
+    setTranscript('');
+  }, []);
 
   const startListening = useCallback(async (customLang = null) => {
     const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -82,28 +85,15 @@ export function useWebSpeechRecognition({
       return false;
     }
 
-    // Stop any current session
+    // Stop any existing session
     stopListening();
+
     setError(null);
     setInterimText('');
-    isManuallyStoppedRef.current = false;
+    accumulatedFinalRef.current = '';
+    isExplicitlyStoppedRef.current = false;
 
     try {
-      // Optional: request mic explicitly to ensure permission grant and track cleanup
-      if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-        try {
-          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          activeMediaStreamRef.current = stream;
-        } catch (permErr) {
-          if (permErr.name === 'NotAllowedError' || permErr.name === 'PermissionDeniedError') {
-            const msg = 'माइक्रोफ़ोन की अनुमति अस्वीकृत है। कृपया ब्राउज़र सेटिंग्स में माइक्रोफ़ोन चालू करें।';
-            setError(msg);
-            onError?.(msg);
-            return false;
-          }
-        }
-      }
-
       const recognition = new SpeechRecognition();
       recognitionRef.current = recognition;
 
@@ -120,95 +110,111 @@ export function useWebSpeechRecognition({
       };
 
       recognition.onresult = (event) => {
-        let currentInterim = '';
-        let currentFinal = '';
+        let sessionFinal = '';
+        let sessionInterim = '';
 
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const item = event.results[i];
-          if (item.isFinal) {
-            currentFinal += item[0].transcript;
+        // Deterministic scan from resultIndex 0 to prevent word duplication
+        for (let i = 0; i < event.results.length; i++) {
+          const res = event.results[i];
+          const text = res[0].transcript;
+          if (res.isFinal) {
+            sessionFinal += (sessionFinal ? ' ' : '') + text.trim();
           } else {
-            currentInterim += item[0].transcript;
+            sessionInterim += (sessionInterim ? ' ' : '') + text.trim();
           }
         }
 
-        if (currentInterim) {
-          setInterimText(currentInterim);
-          onInterim?.(currentInterim);
+        if (sessionInterim) {
+          setInterimText(sessionInterim);
+          onInterim?.(sessionInterim, sessionFinal);
         }
 
-        if (currentFinal) {
-          const finalized = currentFinal.trim();
-          setTranscript(finalized);
+        if (sessionFinal && sessionFinal !== accumulatedFinalRef.current) {
+          accumulatedFinalRef.current = sessionFinal;
+          setTranscript(sessionFinal);
           setInterimText('');
-          onFinal?.(finalized);
+          onFinal?.(sessionFinal);
         }
       };
 
       recognition.onerror = (event) => {
-        console.warn('SpeechRecognition error:', event.error);
-        let errorMsg = '';
+        let userMessage = '';
 
         switch (event.error) {
           case 'not-allowed':
           case 'service-not-allowed':
-            errorMsg = 'माइक्रोफ़ोन की अनुमति अस्वीकृत है। (Permission Denied)';
+            userMessage = 'माइक्रोफ़ोन की अनुमति नहीं मिली। कृपया ब्राउज़र सेटिंग्स में माइक्रोफ़ोन की अनुमति दें।';
+            isExplicitlyStoppedRef.current = true;
             break;
           case 'no-speech':
-            errorMsg = 'कोई आवाज़ सुनाई नहीं दी। कृपया दोबारा बोलें। (No speech detected)';
+            // No speech within recognition window - not a fatal crash
+            userMessage = 'कोई आवाज़ सुनाई नहीं दी। कृपया दोबारा बोलें।';
             break;
           case 'audio-capture':
-            errorMsg = 'माइक्रोफ़ोन नहीं मिला या व्यस्त है। (No microphone found)';
+            userMessage = 'माइक्रोफ़ोन नहीं मिला या किसी अन्य एप्लिकेशन द्वारा उपयोग किया जा रहा है।';
+            isExplicitlyStoppedRef.current = true;
             break;
           case 'network':
-            errorMsg = 'स्पीच रिकॉग्निशन नेटवर्क कनेक्शन त्रुटि। (Network Error)';
+            userMessage = 'स्पीच रिकॉग्निशन नेटवर्क त्रुटि। कृपया इंटरनेट कनेक्शन जांचें।';
             break;
           case 'aborted':
-            // Intentional user cancellation, do not trigger error alert
-            break;
+            // Intentional cancel, do not show alert
+            return;
           default:
-            errorMsg = `वॉइस त्रुटि: ${event.error}`;
+            userMessage = `वॉइस त्रुटि: ${event.error}`;
         }
 
-        if (errorMsg) {
-          setError(errorMsg);
-          onError?.(errorMsg);
+        if (userMessage && event.error !== 'no-speech') {
+          setError(userMessage);
+          onError?.(userMessage);
         }
 
         setIsListening(false);
-        cleanupMicrophoneStream();
       };
 
       recognition.onend = () => {
         setIsListening(false);
-        cleanupMicrophoneStream();
-        onEnd?.();
+
+        // If continuous mode is enabled and user did not click stop, gracefully restart after brief pause
+        if (continuous && !isExplicitlyStoppedRef.current) {
+          restartTimeoutRef.current = setTimeout(() => {
+            if (!isExplicitlyStoppedRef.current) {
+              try {
+                recognition.start();
+              } catch (_) {}
+            }
+          }, 300);
+        } else {
+          onEnd?.();
+        }
       };
 
       recognition.start();
       return true;
     } catch (err) {
-      console.error('Failed to start speech recognition:', err);
-      const msg = err.message || 'स्पीच रिकॉग्निशन शुरू नहीं हो सका।';
-      setError(msg);
-      onError?.(msg);
+      if (err.name !== 'InvalidStateError') {
+        console.error('Failed to start speech recognition:', err);
+        const msg = err.message || 'स्पीच रिकॉग्निशन शुरू नहीं हो सका।';
+        setError(msg);
+        onError?.(msg);
+      }
       setIsListening(false);
-      cleanupMicrophoneStream();
       return false;
     }
-  }, [language, continuous, getBcp47Lang, onInterim, onFinal, onError, onStart, onEnd, stopListening, cleanupMicrophoneStream]);
+  }, [language, continuous, getBcp47Lang, onInterim, onFinal, onError, onStart, onEnd, stopListening]);
 
   // Clean up on component unmount
   useEffect(() => {
     return () => {
+      isExplicitlyStoppedRef.current = true;
+      if (restartTimeoutRef.current) clearTimeout(restartTimeoutRef.current);
       if (recognitionRef.current) {
         try {
           recognitionRef.current.abort();
         } catch (_) {}
       }
-      cleanupMicrophoneStream();
     };
-  }, [cleanupMicrophoneStream]);
+  }, []);
 
   return {
     isSupported,

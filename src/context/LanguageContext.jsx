@@ -156,7 +156,9 @@ export function LanguageProvider({ children }) {
     }
   }, []);
 
-  // Enhanced Text-To-Speech audio player helper with full callback support
+  const heartbeatRef = useRef(null);
+
+  // Enhanced Text-To-Speech audio player helper with GC protection and natural pacing
   const speakText = (text, options = {}) => {
     if (!('speechSynthesis' in window)) {
       console.warn('Speech synthesis not supported in this browser.');
@@ -168,10 +170,15 @@ export function LanguageProvider({ children }) {
 
     if (!text || !text.trim()) return;
 
-    // Clean markdown/asterisks from text so TTS reads naturally
-    const spokenText = text.replace(/[*#_`]/g, '').trim();
+    // Clean markdown, links, and formatting so speech sounds completely natural
+    const spokenText = text
+      .replace(/https?:\/\/[^\s)]+/g, '') // remove URLs
+      .replace(/[*#_`~]/g, '')            // remove markdown
+      .replace(/[()\[\]]/g, '')           // clean brackets
+      .trim();
 
-    // Support both speakText(text, 'hi-IN') and speakText(text, { lang: 'hi-IN', onStart, onEnd, onError })
+    if (!spokenText) return;
+
     let targetLang = lang === 'hi' ? 'hi-IN' : 'en-IN';
     let onStartCallback = null;
     let onEndCallback = null;
@@ -188,23 +195,39 @@ export function LanguageProvider({ children }) {
 
     const utterance = new SpeechSynthesisUtterance(spokenText);
     currentUtteranceRef.current = utterance;
+    // GC root protection: prevent Chromium V8 from garbage collecting the speaking utterance mid-sentence
+    window.__sarkarSaathiUtterance = utterance;
+
     utterance.lang = targetLang;
-    utterance.rate = 0.95; // Slightly slower for elderly comprehension
+    utterance.rate = 0.96; // Comfortable listening pace
     utterance.pitch = 1.0;
 
     // Voice selection: prioritize matching language tag
     const voices = availableVoices.length > 0 ? availableVoices : window.speechSynthesis.getVoices();
     const langPrefix = targetLang.split('-')[0].toLowerCase();
 
-    // Prefer exact tag, then prefix match, fallback to first available
+    // Prefer exact tag, then prefix match, then Indian English for accent, then system default
     const voice = voices.find(v => v.lang.toLowerCase() === targetLang.toLowerCase()) ||
                   voices.find(v => v.lang.toLowerCase().startsWith(langPrefix)) ||
+                  voices.find(v => v.lang.toLowerCase().includes('en-in')) ||
                   voices.find(v => v.default) ||
                   null;
 
     if (voice) {
       utterance.voice = voice;
     }
+
+    // Chrome 15-second freeze prevention heartbeat
+    if (heartbeatRef.current) clearInterval(heartbeatRef.current);
+    heartbeatRef.current = setInterval(() => {
+      if (window.speechSynthesis.speaking) {
+        window.speechSynthesis.pause();
+        window.speechSynthesis.resume();
+      } else {
+        clearInterval(heartbeatRef.current);
+        heartbeatRef.current = null;
+      }
+    }, 10000);
 
     utterance.onstart = () => {
       setIsSpeaking(true);
@@ -214,18 +237,33 @@ export function LanguageProvider({ children }) {
     utterance.onend = () => {
       setIsSpeaking(false);
       currentUtteranceRef.current = null;
+      window.__sarkarSaathiUtterance = null;
+      if (heartbeatRef.current) {
+        clearInterval(heartbeatRef.current);
+        heartbeatRef.current = null;
+      }
       if (onEndCallback) onEndCallback();
     };
 
     utterance.onerror = (e) => {
       setIsSpeaking(false);
       currentUtteranceRef.current = null;
-      // 'canceled' or 'interrupted' is expected when user stops
+      window.__sarkarSaathiUtterance = null;
+      if (heartbeatRef.current) {
+        clearInterval(heartbeatRef.current);
+        heartbeatRef.current = null;
+      }
+      // 'canceled' or 'interrupted' is expected when user interrupts
       if (e.error !== 'canceled' && e.error !== 'interrupted') {
         console.warn('SpeechSynthesis error:', e.error);
         if (onErrorCallback) onErrorCallback(e);
       }
     };
+
+    // Ensure any paused state is resumed
+    if (window.speechSynthesis.paused) {
+      window.speechSynthesis.resume();
+    }
 
     window.speechSynthesis.speak(utterance);
   };
@@ -234,6 +272,11 @@ export function LanguageProvider({ children }) {
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
       currentUtteranceRef.current = null;
+      window.__sarkarSaathiUtterance = null;
+      if (heartbeatRef.current) {
+        clearInterval(heartbeatRef.current);
+        heartbeatRef.current = null;
+      }
       setIsSpeaking(false);
     }
   };
